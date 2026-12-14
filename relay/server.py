@@ -7,24 +7,28 @@ megabytes of subresources per page over its own link.
 
 Pages still loading at the deadline keep loading in the background, so a follow-up
 /v1/fetch for them is usually served from cache.
+
+Native code (libxml2, trafilatura, PDFium) runs in worker processes, see native.py.
 """
 
 import asyncio
 import base64
+import functools
 import gzip
 import json
+import multiprocessing
 import os
 import re
-import threading
+import sys
 import time
 import urllib.parse
 from collections import OrderedDict
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import httpx
-import lxml.html
-import pypdfium2 as pdfium
-import trafilatura
 import zstandard
 from curl_cffi import requests as cffi
 from starlette.applications import Starlette
@@ -33,11 +37,14 @@ from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
 import answer as ans
+import native
+import textproc as tp
 
 SEARXNG = os.environ.get("RELAY_SEARXNG", "http://127.0.0.1:8855")
 # Another relay on a different (residential) IP that takes pages this one is blocked from.
 WORKER = os.environ.get("RELAY_WORKER", "")
 MAX_BODY = 3 * 1024 * 1024
+MAX_PDF = 25 * 1024 * 1024  # a truncated PDF does not parse; papers with figures run past 5 MB
 PAGE_TTL = 6 * 3600
 SEARCH_TTL = 30 * 60
 UA = (
@@ -47,7 +54,69 @@ UA = (
 TEXT_TYPES = ("text/html", "application/xhtml+xml", "text/plain", "application/pdf")
 
 # Extraction is CPU-bound and the box is shared with SCOTUS prod, so cap concurrency.
-EXTRACT_SLOTS = asyncio.Semaphore(3)
+EXTRACT_SLOTS = asyncio.Semaphore(4)
+# Concurrent browser-fingerprinted fetches; libcurl is native code too, so keep it bounded.
+CFFI_SLOTS = asyncio.Semaphore(6)
+KEENABLE = "https://api.keenable.ai/v1/search/public"
+NATIVE_TIMEOUT = 25.0
+
+
+class NativePool:
+    """Runs native.* calls in worker processes. A crash in a C library (libxml2, PDFium) kills a
+    worker; the pool is rebuilt and the call retried once, so the server and the other requests
+    carry on. A call that hangs past the timeout gets the workers killed and the pool rebuilt."""
+
+    def __init__(self, workers=2, max_tasks=200):
+        self.workers, self.max_tasks = workers, max_tasks
+        self.pool = None
+        self.restarts = 0
+
+    def _new(self):
+        # spawn, not fork: forking a process that already runs threads and an event loop is
+        # exactly the kind of thing that corrupts native state.
+        return ProcessPoolExecutor(
+            max_workers=self.workers, mp_context=multiprocessing.get_context("spawn"),
+            max_tasks_per_child=self.max_tasks, initializer=native.warm)
+
+    def _reset(self, old):
+        if self.pool is not old:  # another request already rebuilt it
+            return
+        self.restarts += 1
+        pool, self.pool = self.pool, None
+        try:
+            for p in list((getattr(pool, "_processes", None) or {}).values()):
+                p.kill()
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+    async def run(self, fn, *args):
+        loop = asyncio.get_running_loop()
+        for attempt in (0, 1):
+            if self.pool is None:
+                self.pool = self._new()
+            pool = self.pool
+            try:
+                return await asyncio.wait_for(loop.run_in_executor(pool, fn, *args), NATIVE_TIMEOUT)
+            except BrokenProcessPool:
+                log(ev="native_crash", fn=fn.__name__, attempt=attempt)
+                self._reset(pool)
+                if attempt:
+                    raise RuntimeError("extractor crashed twice on this page")
+            except asyncio.TimeoutError:
+                log(ev="native_timeout", fn=fn.__name__)
+                self._reset(pool)
+                raise RuntimeError("extractor timed out")
+
+
+native_pool = NativePool()
+
+
+def log(**fields):
+    """One compact JSON line per event to stdout (the journal). Never put secrets in here."""
+    fields = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z", **fields}
+    sys.stdout.write(json.dumps(fields, ensure_ascii=False, separators=(",", ":"), default=str) + "\n")
+    sys.stdout.flush()
 
 
 class TTLCache:
@@ -87,21 +156,6 @@ client = httpx.AsyncClient(
 )
 
 
-TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
-
-
-def _extract(html: str, url: str) -> tuple[str, str]:
-    # fast=True skips trafilatura's fallback extractors: identical text on the pages measured,
-    # 1.3 to 3x faster. The title comes from <title> rather than a second full metadata parse.
-    text = trafilatura.extract(
-        html, url=url, output_format="markdown", include_comments=False, include_tables=True,
-        include_images=False, include_links=False, deduplicate=True, fast=True,
-    ) or ""
-    m = TITLE.search(html, 0, 200000)
-    title = lxml.html.fromstring(m.group(1)).text_content().strip() if m and m.group(1).strip() else ""
-    return text, title
-
-
 BLOCKED = (403, 429, 503)
 SE_SITES = {"stackoverflow.com": "stackoverflow", "superuser.com": "superuser", "serverfault.com": "serverfault",
             "askubuntu.com": "askubuntu", "mathoverflow.net": "mathoverflow.net"}
@@ -115,51 +169,24 @@ def _blocked(status: int, headers) -> bool:
 async def _get_httpx(url):
     async with client.stream("GET", url) as r:
         body = bytearray()
+        limit = MAX_PDF if "pdf" in r.headers.get("content-type", "") else MAX_BODY
         if r.status_code < 400:
             async for chunk in r.aiter_bytes():
                 body += chunk
-                if len(body) > MAX_BODY:
+                if len(body) > limit:
                     break
         return r.status_code, r.headers, bytes(body), str(r.url), r.num_bytes_downloaded
 
 
 async def _get_browserlike(url):
     # Chrome's TLS and HTTP/2 fingerprint gets past bot filters that reject plain clients.
-    async with cffi.AsyncSession(impersonate="chrome", timeout=10, allow_redirects=True) as sess:
-        r = await sess.get(url, headers={"Accept-Language": "en-US,en;q=0.9"})
-        body = r.content[:MAX_BODY] if r.status_code < 400 else b""
-        return r.status_code, r.headers, body, str(r.url), len(r.content)
-
-
-# PDFium is not thread-safe; two extraction threads inside it at once segfault the process.
-PDFIUM_LOCK = threading.Lock()
-
-
-def _pdf_text(data: bytes) -> str:
-    with PDFIUM_LOCK:
-        return _pdf_text_locked(data)
-
-
-def _pdf_text_locked(data: bytes) -> str:
-    doc = pdfium.PdfDocument(data)
-    try:
-        parts = []
-        for i in range(min(len(doc), 40)):
-            page = doc[i]
-            parts.append(page.get_textpage().get_text_range())
-        return "\n\n".join(parts)
-    finally:
-        doc.close()
-
-
-def _se_html_to_text(html: str) -> str:
-    # Stack Exchange bodies are HTML fragments; keep code blocks fenced.
-    root = lxml.html.fromstring(f"<div>{html}</div>")
-    for pre in root.iter("pre"):
-        pre.text = "\n```\n" + pre.text_content().strip("\n") + "\n```\n"
-        for child in list(pre):
-            pre.remove(child)
-    return re.sub(r"\n{3,}", "\n\n", root.text_content()).strip()
+    # One session per request, never shared, and at most CFFI_SLOTS at once.
+    async with CFFI_SLOTS:
+        async with cffi.AsyncSession(impersonate="chrome", timeout=10, allow_redirects=True) as sess:
+            r = await sess.get(url, headers={"Accept-Language": "en-US,en;q=0.9"})
+            limit = MAX_PDF if "pdf" in r.headers.get("content-type", "") else MAX_BODY
+            body = r.content[:limit] if r.status_code < 400 else b""
+            return r.status_code, r.headers, body, str(r.url), len(r.content)
 
 
 async def _stack_exchange(url):
@@ -179,13 +206,8 @@ async def _stack_exchange(url):
     items = q.json().get("items") if q.status_code == 200 else None
     if not items:
         return None
-    question = items[0]
-    parts = [f"# {lxml.html.fromstring(question['title']).text_content()}",
-             f"(score {question.get('score', 0)})", _se_html_to_text(question.get("body", ""))]
-    for ans in (a.json().get("items", []) if a.status_code == 200 else []):
-        mark = "accepted answer" if ans.get("is_accepted") else "answer"
-        parts.append(f"## {mark}, score {ans.get('score', 0)}\n\n" + _se_html_to_text(ans.get("body", "")))
-    return {"title": parts[0][2:], "text": "\n\n".join(parts), "status": 200, "final_url": url,
+    title, text = await native_pool.run(native.se_render, items[0], a.json().get("items", []) if a.status_code == 200 else [])
+    return {"title": title, "text": text, "status": 200, "final_url": url,
             "wire_bytes": len(q.content) + len(a.content), "via": "stackexchange-api"}
 
 
@@ -226,25 +248,25 @@ async def _from_worker(url):
 async def _convert(rec, body: bytes, ctype: str, encoding: str | None):
     if ctype == "application/pdf" or body[:5] == b"%PDF-":
         async with EXTRACT_SLOTS:
-            text = await asyncio.to_thread(_pdf_text, body)
+            text = await native_pool.run(native.pdf_text, body)
         rec.setdefault("title", "")
     elif ctype == "text/plain":
         text = body.decode(encoding or "utf-8", errors="replace")
         rec.setdefault("title", "")
     elif ctype and not ctype.startswith(TEXT_TYPES):
-        rec["error"] = f"unsupported content-type {ctype}"
+        rec["error"] = f"unsupported type {ctype}"
         return
     else:
         html = body.decode(encoding or "utf-8", errors="replace")
         t0 = time.monotonic()
         async with EXTRACT_SLOTS:
             t1 = time.monotonic()
-            text, rec["title"] = await asyncio.to_thread(_extract, html, rec["final_url"])
+            text, rec["title"] = await native_pool.run(native.extract_html, html, rec["final_url"])
         rec["slot_wait_ms"], rec["extract_ms"] = round((t1 - t0) * 1000), round((time.monotonic() - t1) * 1000)
     rec["text"] = text
     if not text.strip():
         # Nothing server-rendered to extract: the page builds itself with JavaScript.
-        rec["error"] = "no extractable text (needs javascript)"
+        rec["error"] = "needs JavaScript"
 
 
 async def _load(url: str) -> dict:
@@ -267,18 +289,20 @@ async def _load(url: str) -> dict:
             else:
                 rec.update({"status": status, "final_url": final, "wire_bytes": wire, "via": via})
                 if status >= 400:
-                    rec["error"] = f"http {status}"
+                    rec["error"] = tp.short_status(status)
+                    if headers.get("cf-mitigated") == "challenge":
+                        rec["error"] = f"blocked {status} (bot challenge)"
                 else:
                     ctype = headers.get("content-type", "").split(";")[0].strip().lower()
                     m = re.search(r"charset=([\w-]+)", headers.get("content-type", ""))
                     await _convert(rec, body, ctype, m.group(1) if m else None)
     except Exception as e:  # network errors, decode errors, extractor failures
-        rec["error"] = f"{type(e).__name__}: {e}"[:200]
+        rec["error"] = tp.short_exception(e)
     finally:
         rec["fetch_ms"] = round((time.monotonic() - t0) * 1000)
     # Cache answers that will not change on retry; transient network failures and 5xx do not count.
     err = rec.get("error", "")
-    if not err or 400 <= rec.get("status", 0) < 500 or err.startswith(("unsupported", "no extractable")):
+    if not err or 400 <= rec.get("status", 0) < 500 or err.startswith(("unsupported", "needs JavaScript")):
         pages.put(url, rec)
     return rec
 
@@ -292,7 +316,7 @@ def _page_task(url: str) -> asyncio.Task:
     return t
 
 
-async def _pages(urls, deadline_s, max_chars, use_cache=True):
+async def _pages(urls, deadline_s, max_chars, use_cache=True, query=None, outline=False):
     out, tasks = {}, {}
     for u in urls:
         cached = pages.get(u) if use_cache else None
@@ -304,24 +328,142 @@ async def _pages(urls, deadline_s, max_chars, use_cache=True):
         await asyncio.wait(list(tasks.values()), timeout=deadline_s)
     for u, t in tasks.items():
         # asyncio.wait does not cancel, so a page past the deadline keeps loading into the cache.
-        out[u] = t.result() if t.done() else {"url": u, "error": "still loading at deadline; fetch again shortly"}
-    return [_clip(out[u], max_chars) for u in urls]
+        out[u] = t.result() if t.done() else {"url": u, "error": "still loading; retry shortly"}
+    return [present(out[u], max_chars, query, outline) for u in urls]
 
 
-async def _searx(q: str, n: int, bang: str = "") -> list[dict]:
-    r = await client.get(f"{SEARXNG}/search", params={"q": f"{bang} {q}" if bang else q, "format": "json",
-                                                       "language": "en"}, timeout=6.0)
-    r.raise_for_status()
-    seen, results = set(), []
-    for x in r.json().get("results", []):
+# ------------------------------------------------------------------------------ search
+
+# Searching is two sources in parallel, fused by rank: Keenable's keyless API called directly (it
+# is fast, built for agents, and filters by publish date) and SearXNG across the engines below,
+# which merges them by agreement. Measured through Cloudflare WARP on 2026-12-14: Yahoo, Google,
+# Qwant, DuckDuckGo, Brave and Mojeek were suspended or rate-limited, and SearXNG's Bing engine
+# matches single words of natural-language queries, so those are not used.
+BASE_ENGINES = ("luxxle", "s1search", "yandex", "wikipedia")
+NEWS_ENGINES = ("bing news", "yahoo news")  # the only engines here that honour time_range
+ACADEMIC_ENGINES = ("arxiv", "semantic scholar")
+CODE_ENGINES = ("stackoverflow", "github")
+WEB_ENGINES = ("mdn",)
+GRACE_S = 2.0  # how long the slower of the two sources may trail the faster one
+ACADEMIC_CUES = {"paper", "papers", "arxiv", "preprint", "preprints", "abstract", "journal", "doi", "citation",
+                 "citations", "proceedings", "theorem", "lemma", "meta-analysis", "survey", "benchmark"}
+ACADEMIC_PHRASES = re.compile(r"\b(et al|clinical trial|literature review|peer[- ]reviewed|state of the art)\b", re.I)
+CODE_CUES = {"error", "exception", "traceback", "stackoverflow", "github", "segfault", "compile", "compiler",
+             "syntax", "regex", "api", "sdk", "cli", "npm", "pip", "cargo", "docker", "kubernetes", "git",
+             "python", "javascript", "typescript", "rust", "golang", "java", "sql", "bash", "linux", "ubuntu",
+             "asyncio", "react", "django", "flask", "nodejs", "node", "pytest", "stderr", "deprecated"}
+WEB_CUES = {"css", "html", "dom", "javascript", "webassembly", "fetch", "svg", "canvas", "mdn", "http"}
+
+
+def plan_engines(q: str, freshness: str | None) -> list[str]:
+    words = set(re.findall(r"[a-z0-9.+#-]+", q.lower()))
+    engines = list(BASE_ENGINES)
+    if words & ACADEMIC_CUES or ACADEMIC_PHRASES.search(q):
+        engines += ACADEMIC_ENGINES
+    if words & CODE_CUES or re.search(r"\b[a-z]+\d{3,}\b", q.lower()):  # error codes like E0502
+        engines += CODE_ENGINES
+    if words & WEB_CUES:
+        engines += WEB_ENGINES
+    if freshness:
+        engines += NEWS_ENGINES
+    return engines
+
+
+def _snip(s: str, cap: int = 300) -> str:
+    s = tp.clean_snippet(s)
+    if len(s) <= cap:
+        return s
+    return s[:cap].rsplit(" ", 1)[0] + "..."
+
+
+async def _searx(q: str, engines: list[str], time_range: str | None = None, timeout: float = 6.0):
+    """One SearXNG query across `engines`. Returns (results, answered engines, unresponsive notes)."""
+    params = {"q": q, "format": "json", "language": "en", "engines": ",".join(engines)}
+    if time_range:
+        params["time_range"] = time_range
+    r = await client.get(f"{SEARXNG}/search", params=params, timeout=timeout)
+    if r.status_code != 200:
+        raise RuntimeError(f"searxng http {r.status_code}")
+    d = r.json()
+    out, answered = [], set()
+    for x in d.get("results", []):
         u = x.get("url")
-        if not u or u in seen:
+        if not u:
             continue
-        seen.add(u)
-        results.append({"title": x.get("title", ""), "url": u, "snippet": (x.get("content") or "")[:300]})
-        if len(results) >= n:
-            break
-    return results
+        engs = x.get("engines") or ([x["engine"]] if x.get("engine") else [])
+        answered.update(engs)
+        out.append({"title": x.get("title", ""), "url": u, "snippet": x.get("content") or "",
+                    "date": tp.short_date(x.get("publishedDate")), "engines": list(engs)})
+    unresponsive = [f"{n}: {why}" for n, why in d.get("unresponsive_engines", [])]
+    return out, sorted(answered), unresponsive
+
+
+async def _keenable(q: str, n: int, after: str | None = None, timeout: float = 5.0):
+    """Keenable's keyless API directly: SearXNG's engine cannot pass `published_after`."""
+    body = {"query": q, "max_results": min(n + 2, 12), "snippet_max_length": 300}
+    if after:
+        body["published_after"] = after
+    r = await client.post(KEENABLE, json=body, headers={"X-Keenable-Title": "hyperion-relay"}, timeout=timeout)
+    if r.status_code != 200:
+        raise RuntimeError(f"keenable http {r.status_code}")
+    out = [{"title": x.get("title", ""), "url": x["url"], "snippet": x.get("snippet") or "",
+            "date": tp.short_date(x.get("published_at")), "engines": ["keenable"]}
+           for x in r.json().get("results", []) if x.get("url")]
+    return out, (["keenable"] if out else []), []
+
+
+def _tidy(raw: list[dict], n: int, q: str, cutoff: datetime | None = None) -> list[dict]:
+    """Clean URLs, merge duplicates by canonical URL, drop junk, put real pages before bare
+    homepages, and show at most two results per site."""
+    seen, order = {}, []
+    for x in raw:
+        u = tp.clean_url(x["url"])
+        h = tp.host_of(u)
+        if not u.startswith(("http://", "https://")) or h in tp.JUNK_HOSTS:
+            continue
+        if cutoff and x.get("date") and x["date"] < cutoff.strftime("%Y-%m-%d"):
+            continue
+        k = tp.canon_key(u)
+        e = seen.get(k)
+        if e:
+            e["engines"] += [g for g in x.get("engines", []) if g not in e["engines"]]
+            e["snippet"] = e["snippet"] or _snip(x.get("snippet", ""))
+            e["date"] = e["date"] or x.get("date", "")
+            continue
+        e = {"title": " ".join((x.get("title") or "").split()) or h, "url": u, "host": h,
+             "snippet": _snip(x.get("snippet", "")), "date": x.get("date", ""), "engines": list(x.get("engines", []))}
+        seen[k] = e
+        order.append(e)
+    qt = set(tp.terms(q))
+    if len(qt) >= 3:
+        def bare(e):
+            return tp.is_homepage(e["url"]) and not (set(tp.terms(e["host"].rsplit(".", 1)[0])) & qt)
+        real = [e for e in order if not bare(e)]
+        if len(real) >= 3:
+            order = real + [e for e in order if bare(e)]
+    out, rest, count = [], [], {}
+    for e in order:
+        if count.get(e["host"], 0) < 2:
+            out.append(e)
+            count[e["host"]] = count.get(e["host"], 0) + 1
+        else:
+            rest.append(e)
+    return (out + rest)[:n]
+
+
+def _rrf(lists: list[list[dict]], k: int = 60) -> list[dict]:
+    """Reciprocal rank fusion of ranked lists that came from different services."""
+    score, first = {}, {}
+    for lst in lists:
+        for rank, x in enumerate(lst):
+            key = tp.canon_key(tp.clean_url(x["url"]))
+            score[key] = score.get(key, 0.0) + 1.0 / (k + rank)
+            if key in first:
+                first[key]["engines"] += [g for g in x.get("engines", []) if g not in first[key]["engines"]]
+                first[key]["date"] = first[key].get("date") or x.get("date", "")
+            else:
+                first[key] = dict(x, engines=list(x.get("engines", [])))
+    return [first[key] for key in sorted(score, key=lambda c: -score[c])]
 
 
 BING_UNWRAP = re.compile(r"^https?://(?:www\.)?bing\.com/ck/a\?")
@@ -345,30 +487,17 @@ def _bing_url(href: str) -> str:
         return href
 
 
-async def _bing(q: str, n: int) -> list[dict]:
-    """Bing's own results page, queried directly in the en-US market: same top 3 as Yahoo in
-    54 of 60 measured queries (Yahoo serves Bing's index), about 100 ms sooner. SearXNG's
-    Bing engine is not used for this because it garbles natural-language queries."""
+async def _bing(q: str, n: int):
+    """Last resort: Bing's own results page, en-US market. It matches single words of
+    natural-language queries, so it only runs when SearXNG returned fewer than 3 results."""
     r = await bing_client.get("https://www.bing.com/search", params={"q": q, "setlang": "en-US", "cc": "US", "mkt": "en-US"})
     r.raise_for_status()
-    doc = await asyncio.to_thread(lxml.html.fromstring, r.text)
-    seen, results = set(), []
-    for li in doc.xpath('//li[contains(@class,"b_algo")]'):
-        a = li.xpath(".//h2/a")
-        if not a:
-            continue
-        u = _bing_url(a[0].get("href", ""))
-        if not u.startswith("http") or u in seen:
-            continue
-        seen.add(u)
-        snip = li.xpath('.//p | .//div[contains(@class,"b_caption")]')
-        results.append({"title": a[0].text_content().strip(), "url": u,
-                        "snippet": (snip[0].text_content().strip() if snip else "")[:300]})
-        if len(results) >= n:
-            break
-    if not results:
+    rows = await native_pool.run(native.parse_bing, r.text, n)
+    out = [{"title": t, "url": _bing_url(h), "snippet": sn, "date": "", "engines": ["bing-direct"]}
+           for h, t, sn in rows if _bing_url(h).startswith("http")]
+    if not out:
         raise RuntimeError("bing returned no results (challenge page?)")
-    return results
+    return out, ["bing-direct"], []
 
 
 def _reply(request: Request, obj, status=200) -> Response:
@@ -396,13 +525,17 @@ def _int(d, k, default, lo, hi):
 GOOD_CHARS = 300  # a fetched page counts toward the reply once it has this much text
 
 
-def _clip(rec, max_chars):
-    r = dict(rec)
-    text = r.get("text") or ""
+def present(rec, max_chars, query=None, outline=False):
+    """Shape one fetched page for a reply: the outline, the passages that best match `query`, or
+    the start of the text; `chars` is the full length and `more` what was left out."""
+    r = {k: v for k, v in rec.items() if k != "text"}
+    text = rec.get("text") or ""
     r["chars"] = len(text)
-    if len(text) > max_chars:
-        r["text"] = text[:max_chars]
-        r["truncated"] = True
+    if outline:
+        r["headings"] = tp.headings(text)
+    elif text:
+        r["text"], r["more"] = tp.best_passages(text, query, max_chars)
+        r["truncated"] = r["more"] > 0
     return r
 
 
@@ -410,30 +543,133 @@ class SearchError(Exception):
     pass
 
 
-async def search(request: Request):
-    t0 = time.monotonic()
-    d = await request.json()
-    q = str(d.get("q", "")).strip()
+def endpoint(name):
+    """Decode the JSON body, time the call, and turn any failure into a JSON error plus a log line."""
+    def deco(fn):
+        @functools.wraps(fn)
+        async def wrapper(request: Request):
+            t0 = time.monotonic()
+            try:
+                d = await request.json()
+                if not isinstance(d, dict):
+                    raise ValueError("not an object")
+            except Exception:
+                log(ep=name, err="bad request body")
+                return _reply(request, {"error": "request body must be a JSON object"}, 400)
+            try:
+                return await fn(request, d, t0)
+            except SearchError as e:
+                return _reply(request, {"error": str(e)}, 502)
+            except Exception as e:
+                msg = f"{type(e).__name__}: {e}"[:300]
+                log(ep=name, err=msg, ms=round((time.monotonic() - t0) * 1000))
+                return _reply(request, {"error": f"relay error: {msg}"}, 500)
+        return wrapper
+    return deco
+
+
+@endpoint("search")
+async def search(request: Request, d: dict, t0: float):
+    q = " ".join(str(d.get("q", "")).split())
     if not q:
         return _reply(request, {"error": "missing q"}, 400)
-    try:
-        out = await _run_search(q, _int(d, "n", 8, 1, 20), _int(d, "fetch", 3, 0, 8),
-                                _int(d, "max_chars", 6000, 200, 100000),
-                                t0 + _int(d, "deadline_ms", 5000, 500, 30000) / 1000,
-                                d.get("cache", True) is not False, t0)
-    except SearchError as e:
-        return _reply(request, {"error": str(e)}, 502)
+    out = await _run_search(q, _int(d, "n", 8, 1, 20), _int(d, "fetch", 3, 0, 8),
+                            _int(d, "max_chars", 6000, 200, 100000),
+                            t0 + _int(d, "deadline_ms", 5000, 500, 30000) / 1000,
+                            d.get("cache", True) is not False, t0,
+                            freshness=str(d.get("freshness") or "").lower() or None,
+                            excerpt=_int(d, "excerpt_chars", 0, 0, 20000), src="search")
     return _reply(request, out)
 
 
-async def _run_search(q, n, fetch, max_chars, deadline, use_cache, t0):
+def _quiet(t: asyncio.Task):
+    if not t.cancelled():
+        t.exception()  # mark retrieved: a source that finishes after we moved on may have failed
+
+
+async def _gather(q, n, engines, freshness, cutoff, left):
+    """Ask Keenable and SearXNG at once. Returns (ranked lists, engines that answered, problems).
+    The slower source gets GRACE_S after the faster one; if it is still busy we move on, and it
+    keeps running (Keenable then has the answer cached for the next, identical, query)."""
+    after = cutoff.strftime("%Y-%m-%d") if cutoff else None
+    sx_engines = list(NEWS_ENGINES) if cutoff else [e for e in engines if e not in NEWS_ENGINES]
+    names = {asyncio.ensure_future(_keenable(q, n, after, 6.0)): "keenable",
+             asyncio.ensure_future(_searx(q, sx_engines, freshness if cutoff else None, left())): "searxng"}
+    for t in names:
+        t.add_done_callback(_quiet)
+    done, pending = await asyncio.wait(names, timeout=left(), return_when=asyncio.FIRST_COMPLETED)
+    if pending and done:
+        more, pending = await asyncio.wait(pending, timeout=min(GRACE_S * (2.5 if cutoff else 1), left()))
+        done |= more
+    lists, answered, problems = [], set(), []
+    for t, name in names.items():
+        if t not in done:
+            problems.append(f"{name}: slow, left out")
+        elif t.exception():
+            problems.append(f"{name}: {type(t.exception()).__name__}: {t.exception()}"[:120])
+        else:
+            r, a, u = t.result()
+            if name == "searxng":
+                lists.insert(0, r)  # SearXNG's list already merges engines; Keenable's follows
+            else:
+                lists.append(r)
+            answered.update(a)
+            problems += u
+    return lists, answered, problems
+
+
+async def _search_results(q, n, freshness, deadline, use_cache):
+    """Ranked results plus which engines answered. Cached for SEARCH_TTL."""
+    key = (q, n, freshness or "")
+    hit = searches.get(key) if use_cache else None
+    if hit is not None:
+        return dict(hit, cached=True)
+    cutoff = tp.fresh_cutoff(freshness)
+    engines = plan_engines(q, freshness)
+    fallback, notes = False, []
+
+    def left():
+        return max(0.5, min(6.0, deadline - time.monotonic()))
+
+    # With a freshness window: Keenable filtered by publish date, SearXNG restricted to the news
+    # engines that honour time_range. Fewer than 3 survivors means the window was too tight.
+    lists, answered, problems = await _gather(q, n, engines, freshness, cutoff, left)
+    results = _tidy(_rrf(lists), n, q, cutoff) if lists else []
+    if cutoff and len(results) < 3:
+        notes.append(f"fewer than 3 results from the last {freshness}; older pages included")
+        more, a2, p2 = await _gather(q, n, engines, None, None, left)
+        answered |= a2
+        problems += p2
+        results = _tidy(_rrf([results] + more), n, q)
+    if len(results) < 3 and deadline - time.monotonic() > 0.4:
+        try:
+            r, a, _ = await asyncio.wait_for(_bing(q, n), timeout=min(4.0, left()))
+            answered.update(a)
+            fallback = True
+            results = _tidy(results + r, n, q)
+        except Exception as e:
+            problems.append(f"bing-direct: {type(e).__name__}: {e}"[:120])
+    if not results:
+        why = "; ".join(problems[:4]) or "no engine returned results"
+        log(ep="search", q=q[:200], err=why[:300], unresponsive=problems[:8])
+        raise SearchError(f"search failed: {why}"[:300])
+    out = {"results": results, "engines": sorted(answered), "unresponsive": problems[:8],
+           "fallback": fallback, "notes": notes}
+    if not any("left out" in p for p in problems):  # an incomplete answer is not worth remembering
+        searches.put(key, out)
+    return dict(out, cached=False)
+
+
+async def _run_search(q, n, fetch, max_chars, deadline, use_cache, t0, freshness=None, excerpt=0, src="answer"):
     """Search, then read `fetch` result pages, optimized for time to a useful answer.
 
-    Pages are read from the top fetch+2 results, starting the moment Yahoo answers, and the
+    Pages are read from the top fetch+2 results, starting the moment the search answers, and the
     reply goes out as soon as `fetch` of them have usable text, in rank order, instead of
     waiting for the slowest page. Stragglers keep loading into the cache. (Speculatively
-    loading Bing's top results while Yahoo works was measured and dropped: only 4 of 60 of
+    loading Bing's top results while the search works was measured and dropped: only 4 of 60 of
     them ended up in the final top 3, so it mostly took extraction slots from real pages.)
+    With `excerpt` set, each page's text is the best-matching passages for the query, up to that
+    many characters, instead of the start of the page.
     """
     # use_cache False measures a cold search (used by the benchmark).
     tasks: dict[str, asyncio.Task] = {}
@@ -449,30 +685,12 @@ async def _run_search(q, n, fetch, max_chars, deadline, use_cache, t0):
         else:
             tasks[url] = _page_task(url) if use_cache else asyncio.create_task(_load(url))
 
-    results, engine = (searches.get((q, n)) if use_cache else None), "cache"
-    search_cached = results is not None
-    if results is None:
-        # Yahoo (through SearXNG) first. Bing's own results page used to race it, but from this
-        # box it now matches a single query word ("how many people live in Texas" returned
-        # dictionary pages for "many"), so Bing is only a fallback when Yahoo fails.
-        results, err, engine = None, None, ""
-        for name, make in (("yahoo", lambda: _searx(q, n, bang="!yh")), ("bing", lambda: _bing(q, n))):
-            left = deadline - time.monotonic()
-            if left <= 0.2:
-                break
-            try:
-                got = await asyncio.wait_for(make(), timeout=min(4.0, left))
-            except Exception as e:  # timeouts, HTTP errors, challenge pages
-                err = e
-                continue
-            if got:
-                results, engine = got, name
-                break
-        if not results:
-            msg = f"{type(err).__name__}: {err}" if err else "no results"
-            raise SearchError(f"search failed: {msg}"[:300])
-        searches.put((q, n), results)
+    sr = await _search_results(q, n, freshness, deadline, use_cache)
+    results = sr["results"]
     t_search = time.monotonic()
+
+    def shape(rec):
+        return present(rec, excerpt or max_chars, q if excerpt else None)
 
     chosen = []
     if fetch:
@@ -490,37 +708,50 @@ async def _run_search(q, n, fetch, max_chars, deadline, use_cache, t0):
             if left <= 0:
                 break
             done, pending = await asyncio.wait(pending, timeout=left, return_when=asyncio.FIRST_COMPLETED)
-        chosen = [_clip(tasks[u].result(), max_chars) for u in good()[:fetch]]
+        chosen = [shape(tasks[u].result()) for u in good()[:fetch]]
         if len(chosen) < fetch:
             # Say what happened to the rest so the agent can decide whether to retry them.
             for u in candidates:
                 if len(chosen) >= fetch:
                     break
                 t = tasks[u]
-                if t.done() and len(t.result().get("text") or "") >= GOOD_CHARS:
+                if t.done() and not t.exception() and len(t.result().get("text") or "") >= GOOD_CHARS:
                     continue
                 rec = t.result() if t.done() and not t.exception() else {
-                    "url": u, "error": "still loading at deadline; fetch again shortly"}
-                chosen.append(_clip(rec, max_chars))
+                    "url": u, "error": "still loading; retry shortly"}
+                chosen.append(shape(rec))
+    total_ms = round((time.monotonic() - t0) * 1000)
+    ok = sum(1 for p in chosen if not p.get("error"))
+    log(ep=src, q=q[:200], freshness=freshness, engines=sr["engines"], unresponsive=sr["unresponsive"],
+        results=len(results), fallback=sr["fallback"], search_cached=sr["cached"], pages_ok=ok,
+        pages_failed=len(chosen) - ok, page_errors=[p["error"] for p in chosen if p.get("error")],
+        search_ms=round((t_search - t0) * 1000), ms=total_ms)
     return {
         "query": q,
         "results": results,
         "pages": chosen,
-        "timing": {"search_ms": round((t_search - t0) * 1000), "total_ms": round((time.monotonic() - t0) * 1000),
-                   "search_cached": search_cached, "engine": engine},
+        "engines": sr["engines"],
+        "notes": sr["notes"],
+        "timing": {"search_ms": round((t_search - t0) * 1000), "total_ms": total_ms,
+                   "search_cached": sr["cached"], "engine": "bing" if sr["fallback"] else "searxng",
+                   "engines": sr["engines"], "unresponsive": sr["unresponsive"]},
     }
 
 
-async def fetch(request: Request):
-    t0 = time.monotonic()
-    d = await request.json()
+@endpoint("fetch")
+async def fetch(request: Request, d: dict, t0: float):
     urls = [u for u in d.get("urls", []) if isinstance(u, str) and urlsplit(u).scheme in ("http", "https")][:10]
     if not urls:
         return _reply(request, {"error": "missing urls"}, 400)
     max_chars = _int(d, "max_chars", 12000, 200, 200000)
     deadline = _int(d, "deadline_ms", 8000, 500, 30000) / 1000
-    got = await _pages(urls, deadline, max_chars, d.get("cache", True) is not False)
-    return _reply(request, {"pages": got, "timing": {"total_ms": round((time.monotonic() - t0) * 1000)}})
+    query = " ".join(str(d.get("query") or "").split()) or None
+    got = await _pages(urls, deadline, max_chars, d.get("cache", True) is not False, query, bool(d.get("outline")))
+    ms = round((time.monotonic() - t0) * 1000)
+    log(ep="fetch", urls=len(urls), query=(query or "")[:120], outline=bool(d.get("outline")),
+        pages_ok=sum(1 for p in got if not p.get("error")), pages_failed=sum(1 for p in got if p.get("error")),
+        page_errors=[p["error"] for p in got if p.get("error")], ms=ms)
+    return _reply(request, {"pages": got, "timing": {"total_ms": ms}})
 
 
 answers = TTLCache(300, 10 * 60)
@@ -633,11 +864,22 @@ async def answer(request: Request):
 
 async def healthz(request: Request):
     return _reply(request, {"ok": True, "pages_cached": len(pages.d), "inflight": len(inflight),
+                            "native_restarts": native_pool.restarts,
                             "answers_cached": len(answers.d), "claude": ans.CLAUDE_MODEL if ans._claude else None,
                             "local_model": ans.MODEL if ans.LLM else None})
 
 
-app = Starlette(routes=[
+async def _warm_native():
+    # Spawn the extractor workers now so the first page read does not pay for their imports.
+    if native_pool.pool is None:
+        native_pool.pool = native_pool._new()
+    loop = asyncio.get_running_loop()
+    await asyncio.gather(*(loop.run_in_executor(native_pool.pool, native.warm) for _ in range(native_pool.workers)),
+                         return_exceptions=True)
+    log(ev="start", searxng=SEARXNG, worker=bool(WORKER), native_workers=native_pool.workers)
+
+
+app = Starlette(on_startup=[lambda: asyncio.get_running_loop().create_task(_warm_native())], routes=[
     Route("/v1/search", search, methods=["POST"]),
     Route("/v1/fetch", fetch, methods=["POST"]),
     Route("/v1/answer", answer, methods=["POST"]),

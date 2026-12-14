@@ -1,18 +1,72 @@
+# SearXNG for the Hyperion relay. The relay picks engines per query with `engines=`
+# (server.py plan_engines) and fuses SearXNG's merged list with Keenable's own API; this file
+# only decides which engines exist and how they are treated.
+#
+# Measured 2026-12-14 from scotus-vps, 8 varied queries per engine:
+#   keep   yandex (32 of 32 queries answered, through WARP and direct; a little noisier on news,
+#          so weight 0.7), luxxle and s1search (8/8 each): the general web engines. Luxxle blocks after
+#          a few queries per minute (access denied, SearXNG retries after 3 minutes), so it goes
+#          out on the VPS's own address (outgoing.networks.direct) and the relay does not
+#          depend on it. s1search (Google and Yahoo results via System1) never failed.
+#   keep   arxiv, semantic scholar, github, stackoverflow, mdn, wikipedia: specialists, only
+#          asked when the query looks like one of theirs
+#   keep   bing news, yahoo news: the engines that honour time_range, only asked for `freshness`
+#   not    keenable here: its SearXNG engine is suspended after a single slow reply (news queries
+#          take up to 5 s cold), so the relay calls Keenable's API directly instead
+#   drop   bing (matches single words of natural-language queries: "how many people live in Texas"
+#          returned dictionary pages for "many"), yahoo (HTTP error), brave (429), duckduckgo
+#          (CAPTCHA), google and qwant (access denied), mojeek (blocked after 3 queries), startpage
+#          (proof-of-work CAPTCHA), marginalia (API key), and the other small engines (parsing
+#          errors, timeouts, blocked)
 use_default_settings:
   engines:
     keep_only:
-      - yahoo
-      - bing
-      - duckduckgo
+      - luxxle
+      - s1search
+      - yandex
+      - wikipedia
+      - arxiv
+      - semantic scholar
+      - github
+      - stackoverflow
+      - mdn
+      - bing news
+      - yahoo news
+# luxxle and s1search ship disabled and inactive in SearXNG, yandex disabled.
 engines:
-  - name: yahoo
+  - name: luxxle
     disabled: false
-    weight: 3
-  - name: bing
+    inactive: false
+    network: direct
+    timeout: 2.5
+  - name: s1search
     disabled: false
-    weight: 0.5
-  - name: duckduckgo
-    disabled: true
+    inactive: false
+  - name: yandex
+    disabled: false
+    weight: 0.7
+  - name: wikipedia
+    disabled: false
+  - name: arxiv
+    disabled: false
+    weight: 0.6
+  - name: semantic scholar
+    disabled: false
+    weight: 0.6
+  - name: github
+    disabled: false
+    weight: 0.6
+  - name: stackoverflow
+    disabled: false
+    weight: 0.8
+  - name: mdn
+    disabled: false
+    weight: 0.6
+  - name: bing news
+    disabled: false
+  - name: yahoo news
+    disabled: false
+    inactive: false
 general:
   instance_name: hyperion-relay
   enable_metrics: false
@@ -20,6 +74,12 @@ search:
   safe_search: 0
   formats: [html, json]
   autocomplete: ""
+  # SearXNG's defaults suspend a challenged engine for up to 15 days; an hour is enough here, and
+  # the relay reports which engines answered, so a dead one is visible in the results.
+  suspended_times:
+    cf_SearxEngineCaptcha: 3600
+    cf_SearxEngineAccessDenied: 1800
+    recaptcha_SearxEngineCaptcha: 3600
 server:
   bind_address: "127.0.0.1"
   port: 8855
@@ -29,13 +89,17 @@ server:
   image_proxy: false
   method: GET
 outgoing:
-  request_timeout: 2.5
-  max_request_timeout: 4.0
+  request_timeout: 3.0
+  max_request_timeout: 5.0
   pool_connections: 50
   pool_maxsize: 20
   enable_http2: true
   proxies:
     all://:
       - socks5h://127.0.0.1:40000
+  networks:
+    # Luxxle blocks the shared Cloudflare WARP address quickly; the VPS's own address lasts longer.
+    direct:
+      proxies: {}
 ui:
   static_use_hash: true
